@@ -26,6 +26,17 @@ tags_df = pd.read_csv("../data/raw/tags.csv")
 movie_lens["matchYear"] = movie_lens["title"].apply(extract_movie_year)
 movie_lens["matchVariants"] = movie_lens["title"].apply(get_movie_title_variants)
 
+# Precomputed fields for the movie search used by manual rating entry.
+# Tag count stands in for popularity so well-known films rank first.
+movie_lens["displayTitle"] = movie_lens["title"].apply(format_movie_title)
+movie_lens["searchKey"] = movie_lens["matchVariants"].apply(lambda variants: "|".join(variants))
+movie_lens["popularity"] = (
+    movie_lens["movieId"].map(tags_df["movieId"].value_counts()).fillna(0)
+)
+
+MIN_MANUAL_RATINGS = 5
+MAX_RECOMMENDATIONS = 50
+
 with open("../data/processed/meta.json") as f:
     _meta = json.load(f)
 
@@ -139,6 +150,63 @@ def get_unwatched_movies(my_ratings, movie_lens):
 
 def get_recommendations(file_path, top_n=10):
     my_ratings, movie_lens = match_letterboxd_movielens(file_path)
+
+    return recommend_from_ratings(my_ratings, top_n)
+
+
+# Recommend from ratings entered on the site instead of a Letterboxd CSV.
+# ratings is a list of {"movie_idx": int, "rating": float}; movies are
+# already MovieLens indexes (picked from search), so no title matching needed.
+def get_recommendations_from_list(ratings, top_n=10):
+    my_ratings = pd.DataFrame(ratings, columns=["movie_idx", "rating"])
+
+    my_ratings = my_ratings[
+        my_ratings["movie_idx"].between(0, num_movies - 1)
+        & my_ratings["rating"].between(0.5, 5.0)
+    ]
+
+    # if a movie was added twice, keep the latest rating
+    my_ratings = my_ratings.drop_duplicates(subset="movie_idx", keep="last").copy()
+    my_ratings["movie_idx"] = my_ratings["movie_idx"].astype(int)
+    my_ratings["ratingCentered"] = my_ratings["rating"] - global_mean
+
+    return recommend_from_ratings(my_ratings, top_n)
+
+
+# Search MovieLens titles for the manual rating autocomplete.
+# Titles starting with the query rank first, then anything containing it;
+# within each group more popular films come first.
+def search_movies(query, limit=8):
+    key = normalize_match_title(query)
+
+    if not key:
+        return []
+
+    candidates = movie_lens[
+        movie_lens["searchKey"].str.contains(key, regex=False)
+    ].copy()
+
+    def match_rank(search_key):
+        variants = search_key.split("|")
+
+        if any(variant.startswith(key) for variant in variants):
+            return 0
+        return 1
+
+    candidates["matchRank"] = candidates["searchKey"].apply(match_rank)
+    candidates = candidates.sort_values(
+        by=["matchRank", "popularity"],
+        ascending=[True, False],
+    )
+
+    return [
+        {"movie_idx": int(row["movie_idx"]), "title": row["displayTitle"]}
+        for _, row in candidates.head(limit).iterrows()
+    ]
+
+
+def recommend_from_ratings(my_ratings, top_n=10):
+    top_n = max(1, min(int(top_n), MAX_RECOMMENDATIONS))
 
     if my_ratings.empty:
         return []
