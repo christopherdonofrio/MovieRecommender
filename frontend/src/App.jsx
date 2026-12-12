@@ -1,4 +1,4 @@
-import { useState, useRef } from "react";
+import { useEffect, useState, useRef } from "react";
 import MovieCard from "./MovieCard";
 import ManualRatings, { MIN_RATINGS } from "./ManualRatings";
 
@@ -18,6 +18,12 @@ function App() {
   const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
   const [loading, setLoading] = useState(false);
   const recommendationsRef = useRef(null);
+
+  // The backend scales to zero when idle and takes a while to start, so wake it
+  // as soon as the page opens instead of on the visitor's first search
+  useEffect(() => {
+    fetch(`${API_URL}/`).catch(() => {});
+  }, []);
 
   const ratedMovies = manualRatings.filter((entry) => entry.rating);
   const canSubmit =

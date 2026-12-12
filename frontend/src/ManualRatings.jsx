@@ -2,6 +2,10 @@ import { useEffect, useRef, useState } from "react";
 
 export const MIN_RATINGS = 5;
 
+const SLOW_SEARCH_MS = 1000; // a search slower than this means the server is asleep
+const RETRY_DELAY_MS = 3000;
+const GIVE_UP_AFTER_MS = 90000;
+
 // Five stars where the left half of each star gives a half rating
 function StarRating({ value, onChange }) {
   const [hover, setHover] = useState(null);
@@ -42,6 +46,7 @@ function ManualRatings({ apiUrl, ratings, setRatings }) {
   const [query, setQuery] = useState("");
   const [results, setResults] = useState([]);
   const [open, setOpen] = useState(false);
+  const [status, setStatus] = useState("idle"); // "idle" | "waking" | "error"
   const searchRef = useRef(null);
 
   // Debounced title search against the backend
@@ -50,20 +55,48 @@ function ManualRatings({ apiUrl, ratings, setRatings }) {
     if (query.trim().length < 2) return;
 
     const controller = new AbortController();
-    const timer = setTimeout(() => {
-      fetch(`${apiUrl}/movies/search?q=${encodeURIComponent(query)}`, {
-        signal: controller.signal,
-      })
-        .then((response) => response.json())
-        .then((data) => {
+    const { signal } = controller;
+    let slowTimer;
+
+    // Requests can fail while the server is starting, so keep retrying for a while
+    async function runSearch() {
+      const giveUpAt = Date.now() + GIVE_UP_AFTER_MS;
+      slowTimer = setTimeout(() => setStatus("waking"), SLOW_SEARCH_MS);
+
+      while (!signal.aborted) {
+        try {
+          const response = await fetch(
+            `${apiUrl}/movies/search?q=${encodeURIComponent(query)}`,
+            { signal }
+          );
+          if (!response.ok) throw new Error(`Search failed (${response.status})`);
+
+          const data = await response.json();
+          clearTimeout(slowTimer);
           setResults(data.results || []);
+          setStatus("idle");
           setOpen(true);
-        })
-        .catch(() => {});
-    }, 250);
+          return;
+        } catch {
+          if (signal.aborted) return;
+          clearTimeout(slowTimer);
+
+          if (Date.now() >= giveUpAt) {
+            setStatus("error");
+            return;
+          }
+
+          setStatus("waking");
+          await new Promise((resolve) => setTimeout(resolve, RETRY_DELAY_MS));
+        }
+      }
+    }
+
+    const timer = setTimeout(runSearch, 250);
 
     return () => {
       clearTimeout(timer);
+      clearTimeout(slowTimer);
       controller.abort();
     };
   }, [query, apiUrl]);
@@ -115,7 +148,7 @@ function ManualRatings({ apiUrl, ratings, setRatings }) {
           onFocus={() => results.length && setOpen(true)}
         />
 
-        {open && query.trim().length >= 2 && (
+        {open && status === "idle" && query.trim().length >= 2 && (
           <ul className="search-results">
             {results.length === 0 && (
               <li className="search-empty">No matches found</li>
@@ -131,6 +164,19 @@ function ManualRatings({ apiUrl, ratings, setRatings }) {
           </ul>
         )}
       </div>
+
+      {status !== "idle" && query.trim().length >= 2 && (
+        <p className="search-status" role="status">
+          {status === "waking" ? (
+            <>
+              <span className="spinner" /> Waking up the server. This can take up
+              to a minute, and results will appear on their own.
+            </>
+          ) : (
+            "Couldn't reach the server. Please try your search again in a moment."
+          )}
+        </p>
+      )}
 
       <p className="manual-hint">
         {ratedCount < MIN_RATINGS
